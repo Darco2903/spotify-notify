@@ -2,12 +2,15 @@ import fs from "fs";
 import type { ZodType } from "zod";
 import { err, ResultAsync } from "neverthrow";
 import { Second } from "@darco2903/secondthought";
-import { ExpiryCacheSafeAsync } from "@darco2903/expiry-cache";
+import { ExpiryCacheSafeAsync, ReturnOptions } from "@darco2903/expiry-cache";
 import { RawTokenSchema, type Token } from "./types/index.js";
 import { config } from "../../config.js";
 import { safeFetch, safeParse } from "../../utils.js";
 
 export const API_ORIGIN = "https://api.spotify.com/v1";
+
+/** Seconds before the access token's expiry at which it gets refreshed */
+const TOKEN_EXPIRY_MARGIN = 60;
 
 const initToken: Token = {
     accessToken: "",
@@ -20,7 +23,7 @@ tokenCache.expire(); // Expire immediately to force refresh on first use
 
 export type ApiFetchError = "TOKEN_REFRESH_FAILED" | "FAILED_TO_FETCH" | "FAILED_TO_PARSE_JSON" | "SCHEMA_MISMATCH";
 
-function fetchToken(): ResultAsync<Token, void> {
+function fetchToken(): ResultAsync<ReturnOptions<Token>, void> {
     return safeFetch("https://accounts.spotify.com/api/token", {
         method: "POST",
         headers: {
@@ -56,6 +59,11 @@ function fetchToken(): ResultAsync<Token, void> {
                 }),
         )
         .andTee((token) => {
+            // the cache still holds the previous token here
+            if (token.refreshToken === tokenCache.getRawData().refreshToken) {
+                return;
+            }
+            // Written in place: compose bind-mounts this single file, which a rename over it would fail on (EBUSY)
             return ResultAsync.fromPromise(
                 //
                 fs.promises.writeFile(config.spotify.refreshTokenPath, token.refreshToken, "utf-8"),
@@ -63,7 +71,12 @@ function fetchToken(): ResultAsync<Token, void> {
                     console.error("Failed to write refresh token to file:", error);
                 },
             );
-        });
+        })
+        .map((token) =>
+            // Keep the token until shortly before Spotify expires it, instead of the cache's 1 minute default.
+            // At least 1s, as 0 would mean never expire
+            ReturnOptions.ExpiresIn(token, new Second(Math.max(token.expiresIn.time - TOKEN_EXPIRY_MARGIN, 1))),
+        );
 }
 
 export function apiFetchRaw(endpoint: string): ResultAsync<any, ApiFetchError> {

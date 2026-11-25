@@ -1,9 +1,10 @@
+import fs from "fs";
 import type { ResultAsync } from "neverthrow";
 import type { ApiFetchError } from "../api/core.js";
 import { CacheEntry } from "./CacheEntry.js";
-import type { PlaylistLight } from "../api/types/index.js";
+import type { PlaylistLight, TrackLight } from "../api/types/index.js";
 import { fetchPlaylistTracksFull as fetchPlaylistItemsFull } from "../api/endpoints.js";
-import { logInfo } from "../../logger.js";
+import { logError, logInfo, logWarning } from "../../logger.js";
 
 export class Cache {
     protected cache: Map<string, CacheEntry>;
@@ -12,53 +13,54 @@ export class Cache {
         this.cache = new Map();
     }
 
-    async load(channelId: string, playlistId: string): Promise<boolean> {
+    /**
+     * Loads the cache file of a playlist. Returns null when there is none.
+     * A corrupt file is renamed to `.corrupt` and treated as missing, so the entry gets rebuilt.
+     */
+    async load(channelId: string, playlistId: string): Promise<CacheEntry | null> {
         const entry = await CacheEntry.loadFromFile(channelId, playlistId);
-        // console.log("CacheEntry loaded:", !!entry);
-        if (entry.isErr()) {
-            console.error(`\nError loading cache for playlist ${playlistId}:`, entry.error);
-            process.exit(1);
-        } else if (entry.value !== null) {
-            this.cache.set(playlistId, entry.value);
-            return true;
+        if (entry.isOk()) {
+            if (entry.value !== null) {
+                this.cache.set(playlistId, entry.value);
+            }
+            return entry.value;
         }
-        return false;
+
+        if (entry.error.kind === "READ") {
+            logError(`\nError loading cache for playlist ${playlistId}: ${entry.error.message}`);
+            process.exit(1);
+        }
+
+        const filePath = CacheEntry.getFilePath(playlistId);
+        logWarning(`\nCorrupt cache for playlist ${playlistId}: ${entry.error.message}`);
+        await fs.promises
+            .rename(filePath, `${filePath}.corrupt`)
+            .then(() => logWarning(`Moved it to ${filePath}.corrupt, rebuilding the cache entry`))
+            .catch((e) => logError(`Failed to move the corrupt cache file aside: ${e}`));
+        return null;
     }
 
     get(playlistId: string): CacheEntry | undefined {
         return this.cache.get(playlistId);
     }
 
+    /** Fetches all the tracks of a playlist and adds a new entry for it */
     set(channelId: string, playlist: PlaylistLight): ResultAsync<CacheEntry, ApiFetchError> {
-        return fetchPlaylistItemsFull(playlist, (progress) => {
-            logInfo(
-                `${"Fetching tracks:".cyan} ${progress.current.toString().padStart(progress.total.toString().length, "0").green}/${
-                    progress.total.toString().yellow
-                }`,
-            );
-        }).map((items) => {
+        return this.fetchTracks(playlist).map((items) => {
             const entry = new CacheEntry(channelId, playlist, items);
             this.cache.set(playlist.id, entry);
-            // console.log("number of entries in cache:", this.cache.size);
             return entry;
         });
     }
 
-    update(playlist: PlaylistLight): ResultAsync<CacheEntry | null, ApiFetchError> {
+    /** Fetches all the tracks of a playlist, without touching its entry */
+    fetchTracks(playlist: PlaylistLight): ResultAsync<TrackLight[], ApiFetchError> {
         return fetchPlaylistItemsFull(playlist, (progress) => {
             logInfo(
                 `${"Fetching tracks:".cyan} ${progress.current.toString().padStart(progress.total.toString().length, "0").green}/${
                     progress.total.toString().yellow
                 }`,
             );
-        }).map((items) => {
-            const entry = this.cache.get(playlist.id);
-            if (entry === undefined) {
-                return null;
-            }
-            // console.log("cache found:", !!entry);
-            entry.update(playlist, items);
-            return entry;
         });
     }
 

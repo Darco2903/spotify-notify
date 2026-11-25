@@ -4,61 +4,62 @@ import { exists, safeJSONParse, safeParse } from "../../utils.js";
 import { CacheDataSchema, type CacheData } from "./types/cache.js";
 import type { PlaylistCache, TrackLight } from "../api/types/index.js";
 import { config } from "../../config.js";
-import { ok, ResultAsync } from "neverthrow";
+import { err, ok, ResultAsync } from "neverthrow";
+
+/** READ: the file could not be read. CORRUPT: it was read but is not valid cache data. */
+export type CacheLoadError = { kind: "READ" | "CORRUPT"; message: string };
 
 export class CacheEntry {
     protected channelId: string;
+    /** Last committed state, the one saved to disk */
     protected playlist: PlaylistCache;
-    protected lastPlaylist: PlaylistCache;
     protected tracks: TrackLight[];
-    protected lastTracks: TrackLight[];
-    protected lastSnapshotId: string;
+    /** Latest snapshot seen while polling, not committed yet */
+    protected pendingSnapshotId: string;
     protected snapshotIdle: number;
 
     static getFilePath(playlistId: string): string {
         return path.join(config.cache.path, `${playlistId}.json`);
     }
 
-    static loadFromFile(channelId: string, playlistId: string): ResultAsync<CacheEntry | null, string> {
+    static loadFromFile(channelId: string, playlistId: string): ResultAsync<CacheEntry | null, CacheLoadError> {
         const filePath = CacheEntry.getFilePath(playlistId);
         return ResultAsync.fromSafePromise(
             //
             exists(filePath),
         ).andThen((exists) => {
-            if (exists) {
-                return ResultAsync.fromPromise(
-                    //
-                    fs.promises.readFile(filePath, "utf-8"),
-                    (e) => `Failed to read cache file: ${e}`,
-                )
-                    .andThen((data) => safeJSONParse(data))
-                    .mapErr((e) => `Failed to parse JSON from cache file: ${e}`)
+            if (!exists) {
+                return ok(null);
+            }
+            return ResultAsync.fromPromise(
+                //
+                fs.promises.readFile(filePath, "utf-8"),
+                (e): CacheLoadError => ({ kind: "READ", message: `Failed to read cache file: ${e}` }),
+            ).andThen((data) =>
+                safeJSONParse(data)
+                    .mapErr((): CacheLoadError => ({ kind: "CORRUPT", message: "Cache file is not valid JSON" }))
                     .andThen((json) =>
                         safeParse(CacheDataSchema, json)
                             .map((parsed) => new CacheEntry(channelId, parsed.playlist, parsed.items))
-                            .mapErr((error) => `Error parsing cache data for playlist ${playlistId}: ${error.message}`),
-                    );
-            }
-            return ok(null);
+                            .mapErr((error): CacheLoadError => ({ kind: "CORRUPT", message: `Cache data does not match the schema: ${error.message}` })),
+                    ),
+            );
         });
     }
 
     constructor(channelId: string, playlist: PlaylistCache, tracks: TrackLight[]) {
         this.channelId = channelId;
         this.playlist = playlist;
-        this.lastPlaylist = playlist;
         this.tracks = tracks;
-        this.lastTracks = tracks;
-        this.lastSnapshotId = playlist.snapshot_id;
+        this.pendingSnapshotId = playlist.snapshot_id;
         this.snapshotIdle = -1;
     }
 
+    /** Commits a new state, to be called once its new tracks have been notified */
     update(playlist: PlaylistCache, tracks: TrackLight[]): void {
-        this.lastPlaylist = this.playlist;
         this.playlist = playlist;
-        this.lastTracks = this.tracks;
         this.tracks = tracks;
-        this.lastSnapshotId = playlist.snapshot_id;
+        this.pendingSnapshotId = playlist.snapshot_id;
         this.snapshotIdle = -1;
     }
 
@@ -82,52 +83,51 @@ export class CacheEntry {
         return this.playlist.items.total;
     }
 
-    getLastTrackCount(): number {
-        return this.lastPlaylist.items.total;
-    }
-
     getSnapshotId(): string {
         return this.playlist.snapshot_id;
     }
 
     async save(): Promise<void> {
-        // console.log(`Saving cache entry for playlist ${this.getId()}`);
         const data = JSON.stringify({
             playlist: this.playlist,
             items: this.tracks,
         } satisfies CacheData);
         const filePath = CacheEntry.getFilePath(this.getId());
-        // console.log(`Saving cache entry for playlist ${this.getId()} to ${filePath}`);
+        const tmpPath = `${filePath}.tmp`;
         await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-        await fs.promises.writeFile(filePath, data);
+        // Write then rename, so an interrupted write never leaves a truncated cache file
+        await fs.promises.writeFile(tmpPath, data);
+        await fs.promises.rename(tmpPath, filePath);
     }
 
-    checkDiff(): [TrackLight, number][] {
+    /** Tracks of `tracks` not in the committed state, with their position in `tracks` */
+    diff(tracks: TrackLight[]): [TrackLight, number][] {
+        const knownIds = new Set(this.tracks.map((track) => track.item.id));
         const diff: [TrackLight, number][] = [];
-        const lastTrackIds = new Set(this.lastTracks.map((track) => track.item.id));
-        for (let i = 0; i < this.tracks.length; i++) {
-            const track = this.tracks[i];
-            if (!lastTrackIds.has(track.item.id)) {
-                diff.push([track, i]);
+        for (let i = 0; i < tracks.length; i++) {
+            if (!knownIds.has(tracks[i].item.id)) {
+                diff.push([tracks[i], i]);
             }
         }
         return diff;
     }
 
-    checkSnapshotIdle(lastSnapshotId: string): number {
-        if (this.lastSnapshotId === lastSnapshotId) {
-            // console.log("snapshot idling");
-            if (this.snapshotIdle > 0) {
-                this.snapshotIdle--;
-            } else if (this.snapshotIdle === 0) {
-                this.snapshotIdle = -1; // Reset idle state
-            }
-        } else {
-            // console.log("snapshot changed, resetting idle");
-            this.lastSnapshotId = lastSnapshotId;
+    /**
+     * Debounces snapshot changes.
+     * Returns -1 when the snapshot matches the committed one, 0 when the pending snapshot has been
+     * stable for `idleTimes` checks and should be fetched, or the number of checks left otherwise.
+     * Stays at 0 until `update` commits the snapshot, so a failed fetch or notification is retried on the next check.
+     */
+    checkSnapshotIdle(snapshotId: string): number {
+        if (snapshotId === this.playlist.snapshot_id) {
+            this.pendingSnapshotId = snapshotId;
+            this.snapshotIdle = -1;
+        } else if (snapshotId !== this.pendingSnapshotId) {
+            this.pendingSnapshotId = snapshotId;
             this.snapshotIdle = config.spotify.idleTimes;
+        } else if (this.snapshotIdle > 0) {
+            this.snapshotIdle--;
         }
-        // console.log(`Current snapshot idle: ${this.snapshotIdle}`);
         return this.snapshotIdle;
     }
 }

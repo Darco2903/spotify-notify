@@ -4,6 +4,7 @@ import ClientWrapper from "../wrapper.js";
 import { log, logError, logInfo, logNewLine, logStart } from "../logger.js";
 import { fetchPlaylist, fetchUser } from "./api/endpoints.js";
 import { Cache } from "./entries/cache.js";
+import type { CacheEntry } from "./entries/CacheEntry.js";
 import { createLink, formatTime, wait } from "../utils.js";
 import type { PlaylistCache, PlaylistLight, TrackLight, User } from "./api/types/index.js";
 import { config } from "../config.js";
@@ -43,9 +44,8 @@ function createEmbed(track: TrackLight, position: number, user: User | null): AP
         ],
         url: track.item.external_urls.spotify,
         color: 0x1db954, // Spotify green
-        image: {
-            url: track.item.album.images[0].url,
-        },
+        // some albums have no cover
+        image: track.item.album.images[0] ? { url: track.item.album.images[0].url } : undefined,
         provider: {
             name: "Spotify",
             url: "https://spotify.com",
@@ -117,23 +117,19 @@ function createNotificationMessage(playlist: PlaylistCache, lastTrack: TrackLigh
     };
 }
 
-async function notify(client: ClientWrapper<true>, playlistId: string, tracks: [TrackLight, number][]) {
-    const playlistConfig = getPlaylistConfig(playlistId);
+/**
+ * Sends the notification for the new tracks of a playlist, `allTracks` being its full new track list.
+ * Throws if nothing could be sent or a send failed.
+ */
+async function notify(client: ClientWrapper<true>, playlist: PlaylistCache, allTracks: TrackLight[], tracks: [TrackLight, number][]) {
+    const playlistConfig = getPlaylistConfig(playlist.id);
     if (!playlistConfig) {
-        logError(`Playlist configuration not found for Id: ${playlistId}`);
-        return;
-    }
-
-    const entry = cache.get(playlistId);
-    if (!entry) {
-        logError(`No cached data found for playlist Id: ${playlistId}`);
-        return;
+        throw new Error(`Playlist configuration not found for Id: ${playlist.id}`);
     }
 
     const channel = client.channels.cache.get(playlistConfig.channelId);
     if (!channel?.isSendable()) {
-        logError(`Channel ${playlistConfig.channelId} is not sendable or does not exist.`);
-        return;
+        throw new Error(`Channel ${playlistConfig.channelId} is not sendable or does not exist.`);
     }
 
     // logInfo(`Notifying about ${tracks.length} new tracks in playlist ${playlistId} (${playlistConfig.name})`);
@@ -147,8 +143,8 @@ async function notify(client: ClientWrapper<true>, playlistId: string, tracks: [
         }
     }
 
-    const lastTrack = entry.getTracks()[entry.getTracks().length - 1];
-    const notifMessage = createNotificationMessage(entry.getPlaylist(), lastTrack);
+    const lastTrack = allTracks[allTracks.length - 1];
+    const notifMessage = createNotificationMessage(playlist, lastTrack);
     await channel.send({
         content: `Content just dropped!${mention}`,
         embeds: [notifMessage],
@@ -162,27 +158,42 @@ async function notify(client: ClientWrapper<true>, playlistId: string, tracks: [
     }
 }
 
-function isSnapshotUpdated(playlist: PlaylistLight): boolean {
-    const entry = cache.get(playlist.id);
-    return !!entry && playlist.snapshot_id !== entry.getSnapshotId();
-}
-
-function checkSnapshot(playlist: PlaylistLight): number {
-    const entry = cache.get(playlist.id);
-    return entry?.checkSnapshotIdle(playlist.snapshot_id) ?? -1;
-}
-
-async function updatePlaylist(playlist: PlaylistLight): Promise<[TrackLight, number][]> {
-    const entry = await cache.update(playlist);
-    if (entry.isOk() && entry.value !== null) {
-        // check diffs
-        const diff = entry.value.checkDiff();
-        logInfo(`Found ${diff.length.toString().yellow} new tracks`);
-
-        await entry.value.save().catch(logError);
-        return diff;
+/**
+ * Fetches the tracks of a playlist, notifies the new ones, then commits and saves the entry.
+ * Nothing is committed if the fetch or the notification fails, so the next check retries.
+ */
+async function syncPlaylist(client: ClientWrapper<true>, entry: CacheEntry, playlist: PlaylistLight): Promise<void> {
+    const tracksRes = await cache.fetchTracks(playlist);
+    if (tracksRes.isErr()) {
+        logError(`Failed to fetch the tracks of playlist ${playlist.id}: ${tracksRes.error}, retrying on next check`);
+        return;
     }
-    return [];
+
+    const tracks = tracksRes.value;
+    const diff = entry.diff(tracks);
+    logInfo(`Found ${diff.length.toString().yellow} new tracks`);
+
+    if (diff.length > 0) {
+        try {
+            await notify(client, playlist, tracks, diff);
+        } catch (error) {
+            logError(`Failed to notify about new tracks in playlist ${playlist.id}: ${error}, retrying on next check`);
+            return;
+        }
+    }
+
+    entry.update(playlist, tracks);
+    await entry.save().catch((error) => logError(`Failed to save the cache of playlist ${playlist.id}: ${error}`));
+}
+
+/** Creates the cache entry of a playlist, logging instead of failing so the next check can retry */
+async function createEntry(channelId: string, playlist: PlaylistLight): Promise<void> {
+    const entryRes = await cache.set(channelId, playlist);
+    if (entryRes.isErr()) {
+        logError(`Failed to create the cache entry of playlist ${playlist.id}: ${entryRes.error}, retrying on next check`);
+        return;
+    }
+    await entryRes.value.save().catch((error) => logError(`Failed to save the cache of playlist ${playlist.id}: ${error}`));
 }
 
 function idleActivity(client: ClientWrapper<true>) {
@@ -225,7 +236,15 @@ async function checkForUpdates(client: ClientWrapper<true>) {
         const playlist = playlistRes.value;
         log(` (${playlist.name})`.cyan);
 
-        const check = checkSnapshot(playlist);
+        const entry = cache.get(playlist.id);
+        if (!entry) {
+            // the entry could not be created at startup or on a previous check
+            log(" -> No cache entry found, creating new entry\n".yellow);
+            await createEntry(playlistConfig.channelId, playlist);
+            continue;
+        }
+
+        const check = entry.checkSnapshotIdle(playlist.snapshot_id);
 
         switch (check) {
             case -1:
@@ -234,17 +253,7 @@ async function checkForUpdates(client: ClientWrapper<true>) {
 
             case 0:
                 log(" -> Snapshot changed, updating cache\n".yellow);
-                const diff = await updatePlaylist(playlist).catch((error) => {
-                    logError(`Failed to update playlist ${playlist.id}: ${error}`);
-                    return [];
-                });
-
-                if (diff.length > 0) {
-                    await notify(client, playlist.id, diff).catch((error) => {
-                        logNewLine();
-                        logError(`Failed to notify about new tracks in playlist: ${error}`);
-                    });
-                }
+                await syncPlaylist(client, entry, playlist);
                 break;
 
             default:
@@ -284,29 +293,19 @@ export async function main(client: ClientWrapper<true>) {
         const playlist = playlistRes.value;
         log(` (${playlist.name})`.cyan);
 
-        if (await cache.load(channelId, playlistId)) {
+        const entry = await cache.load(channelId, playlistId);
+        if (entry) {
             // CacheEntry found -> if snapshot changed -> update the cache
-            if (isSnapshotUpdated(playlist)) {
+            if (playlist.snapshot_id !== entry.getSnapshotId()) {
                 log(" -> Snapshot changed, updating cache\n".yellow);
-                const diff = await updatePlaylist(playlist).catch((error) => {
-                    logError(`Failed to update playlist ${playlistId}: ${error}`);
-                    return [];
-                });
-
-                if (diff.length > 0) {
-                    await notify(client, playlist.id, diff).catch((error) => {
-                        logError(`Failed to notify about new tracks in playlist: ${error}`);
-                    });
-                }
+                await syncPlaylist(client, entry, playlist);
             } else {
                 log(" -> No snapshot change\n");
             }
         } else {
             // CacheEntry not found
             log(" -> No cache entry found, creating new entry\n".yellow);
-            cache.set(channelId, playlist).andTee(async (entry) => {
-                await entry.save().catch(logError);
-            });
+            await createEntry(channelId, playlist);
         }
     }
 

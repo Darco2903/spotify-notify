@@ -16,9 +16,12 @@ new ClientWrapper()
         process.exit(1);
     });
 
-process.on("SIGINT", async () => {
+async function shutdown() {
     if (wrapper) {
         await wrapper.stop();
     }
     process.exit(0);
-});
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
