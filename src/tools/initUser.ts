@@ -16,14 +16,9 @@ const AccessTokenSchema = z.object({
 
 type AccessTokenResponse = z.infer<typeof AccessTokenSchema>;
 
-function generateCodeVerifier(length: number) {
-    let text = "";
-    const possible = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-
-    for (let i = 0; i < length; i++) {
-        text += possible.charAt(Math.floor(Math.random() * possible.length));
-    }
-    return text;
+/** 86 characters of cryptographically random base64url, within PKCE's 43 to 128 unreserved characters */
+function generateCodeVerifier(): string {
+    return crypto.randomBytes(64).toString("base64url");
 }
 
 async function generateCodeChallenge(codeVerifier: string): Promise<string> {
@@ -69,7 +64,7 @@ async function getStdin(): Promise<string> {
 }
 
 (async () => {
-    const verifier = generateCodeVerifier(128);
+    const verifier = generateCodeVerifier();
     const challenge = await generateCodeChallenge(verifier);
 
     const params = new URLSearchParams();

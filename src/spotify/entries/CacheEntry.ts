@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import { exists, safeJSONParse, safeParse } from "../../utils.js";
 import { CacheDataSchema, type CacheData } from "./types/cache.js";
-import type { PlaylistCache, TrackLight } from "../api/types/index.js";
+import { isPlayable, type PlayableTrack, type PlaylistCache, type TrackLight } from "../api/types/index.js";
 import { config } from "../../config.js";
 import { err, ok, ResultAsync } from "neverthrow";
 
@@ -100,13 +100,17 @@ export class CacheEntry {
         await fs.promises.rename(tmpPath, filePath);
     }
 
-    /** Tracks of `tracks` not in the committed state, with their position in `tracks` */
-    diff(tracks: TrackLight[]): [TrackLight, number][] {
-        const knownIds = new Set(this.tracks.map((track) => track.item.id));
-        const diff: [TrackLight, number][] = [];
+    /**
+     * Tracks of `tracks` not in the committed state, with their position in `tracks`.
+     * Local files and unavailable items have no id to compare, so they are never returned.
+     */
+    diff(tracks: TrackLight[]): [PlayableTrack, number][] {
+        const knownIds = new Set(this.tracks.filter(isPlayable).map((track) => track.item.id));
+        const diff: [PlayableTrack, number][] = [];
         for (let i = 0; i < tracks.length; i++) {
-            if (!knownIds.has(tracks[i].item.id)) {
-                diff.push([tracks[i], i]);
+            const track = tracks[i];
+            if (isPlayable(track) && !knownIds.has(track.item.id)) {
+                diff.push([track, i]);
             }
         }
         return diff;

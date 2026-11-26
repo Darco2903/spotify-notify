@@ -2,9 +2,9 @@ import { okAsync, type Result, ResultAsync } from "neverthrow";
 import { API_ORIGIN, apiFetch, type ApiFetchError } from "./core.js";
 import {
     PlaylistItemsLightSchema,
-    PlaylistLightSchema,
+    PlaylistCacheSchema,
     // UserSchema,
-    type PlaylistLight,
+    type PlaylistCache,
     type PlaylistItemsLight,
     type TrackLight,
     type User,
@@ -17,8 +17,12 @@ type PlaylistTrackProgress = {
     total: number;
 };
 
-export function fetchPlaylist(playlistId: string): ResultAsync<PlaylistLight, ApiFetchError> {
-    return apiFetch(`/playlists/${playlistId}`, PlaylistLightSchema);
+/** Only what the poll uses, without the first page of items the playlist object embeds by default */
+const PLAYLIST_FIELDS = "name,description,external_urls,id,images,snapshot_id,items(total)";
+
+export function fetchPlaylist(playlistId: string): ResultAsync<PlaylistCache, ApiFetchError> {
+    const params = new URLSearchParams({ fields: PLAYLIST_FIELDS });
+    return apiFetch(`/playlists/${playlistId}?${params}`, PlaylistCacheSchema);
 }
 
 // export function fetchPlaylistTracks(playlistId: string, offset: number, limit: number): ResultAsync<PlaylistItemsLight, ApiFetchError> {
@@ -29,7 +33,7 @@ export function fetchPlaylist(playlistId: string): ResultAsync<PlaylistLight, Ap
 // }
 
 export function fetchPlaylistTracksFull(
-    playlist: PlaylistLight,
+    playlist: PlaylistCache,
     progressCallback: (progress: PlaylistTrackProgress) => void = () => {},
 ): ResultAsync<TrackLight[], ApiFetchError> {
     return ResultAsync.fromPromise(

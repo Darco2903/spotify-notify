@@ -1,12 +1,12 @@
 import { ActivityType, MessagePayload } from "discord.js";
-import type { APIEmbed, SendableChannels } from "discord.js";
+import type { APIEmbed, APIEmbedField, SendableChannels } from "discord.js";
 import ClientWrapper from "../wrapper.js";
 import { log, logError, logInfo, logNewLine, logStart } from "../logger.js";
 import { fetchPlaylist, fetchUser } from "./api/endpoints.js";
 import { Cache } from "./entries/cache.js";
 import type { CacheEntry } from "./entries/CacheEntry.js";
-import { createLink, formatTime, wait } from "../utils.js";
-import type { PlaylistCache, PlaylistLight, TrackLight, User } from "./api/types/index.js";
+import { createLink, discordRelativeTime, formatTime, latestDate, wait } from "../utils.js";
+import type { PlayableTrack, PlaylistCache, User } from "./api/types/index.js";
 import { config } from "../config.js";
 
 const cache = new Cache();
@@ -16,32 +16,39 @@ function getPlaylistConfig(playlistId: string) {
     return config.spotify.playlists.find((p) => p.playlistId === playlistId) || null;
 }
 
-function createEmbed(track: TrackLight, position: number, user: User | null): APIEmbed {
+function createEmbed(track: PlayableTrack, position: number, user: User | null): APIEmbed {
+    const fields: APIEmbedField[] = [
+        {
+            name: "Index",
+            value: `#${position + 1}`,
+            inline: true,
+        },
+        {
+            name: "Duration",
+            value: formatTime(track.item.duration_ms / 1000),
+            inline: true,
+        },
+    ];
+    // null on some very old playlists
+    if (track.added_at !== null) {
+        fields.push({
+            name: "Added At",
+            value: discordRelativeTime(track.added_at),
+            inline: true,
+        });
+    }
+
     return {
         title: track.item.name,
-        description: track.item.artists.map((artist) => createLink(artist.name, artist.external_urls.spotify)).join(" - "),
+        description: track.item.artists
+            .map((artist) => (artist.external_urls.spotify ? createLink(artist.name, artist.external_urls.spotify) : artist.name))
+            .join(" - "),
         author: {
             name: user?.display_name || "Unknown",
             // icon_url: user?.images[0]?.url,
             url: user?.external_urls.spotify,
         },
-        fields: [
-            {
-                name: "Index",
-                value: `#${position + 1}`,
-                inline: true,
-            },
-            {
-                name: "Duration",
-                value: formatTime(track.item.duration_ms / 1000),
-                inline: true,
-            },
-            {
-                name: "Added At",
-                value: `<t:${Math.floor(new Date(track.added_at).getTime() / 1000)}:R>`,
-                inline: true,
-            },
-        ],
+        fields,
         url: track.item.external_urls.spotify,
         color: 0x1db954, // Spotify green
         // some albums have no cover
@@ -50,11 +57,11 @@ function createEmbed(track: TrackLight, position: number, user: User | null): AP
             name: "Spotify",
             url: "https://spotify.com",
         },
-        timestamp: new Date(track.added_at).toISOString(),
+        timestamp: track.added_at !== null ? new Date(track.added_at).toISOString() : undefined,
     };
 }
 
-function createTrackMessage(channel: SendableChannels, tracks_chunk: [TrackLight, number][], user: (User | null)[]): MessagePayload {
+function createTrackMessage(channel: SendableChannels, tracks_chunk: [PlayableTrack, number][], user: (User | null)[]): MessagePayload {
     return MessagePayload.create(channel, {
         embeds: tracks_chunk.map(([track, position], i) => createEmbed(track, position, user[i])),
     });
@@ -72,16 +79,17 @@ async function getUserWithCache(userId: string, cache: Map<string, User>): Promi
     return user;
 }
 
-async function createUserList(track_chunk: [TrackLight, number][], userCache: Map<string, User>): Promise<(User | null)[]> {
+async function createUserList(track_chunk: [PlayableTrack, number][], userCache: Map<string, User>): Promise<(User | null)[]> {
     const users = [];
     for (const [track] of track_chunk) {
-        const user = await getUserWithCache(track.added_by.id, userCache);
+        // added_by is null on some very old playlists, shown as Unknown
+        const user = track.added_by === null ? null : await getUserWithCache(track.added_by.id, userCache);
         users.push(user);
     }
     return users;
 }
 
-async function notifyTracks(channel: SendableChannels, track_chunk: [TrackLight, number][], userCache: Map<string, User>) {
+async function notifyTracks(channel: SendableChannels, track_chunk: [PlayableTrack, number][], userCache: Map<string, User>) {
     const users = await createUserList(track_chunk, userCache);
     // if (users.some((user) => user === null)) {
     //     logWarning("One or more users not found.");
@@ -93,7 +101,23 @@ async function notifyTracks(channel: SendableChannels, track_chunk: [TrackLight,
     // logInfo(`Notification sent for playlist ${cached.getName()} (${playlistId})`);
 }
 
-function createNotificationMessage(playlist: PlaylistCache, lastTrack: TrackLight): APIEmbed {
+/** `lastUpdated` is the latest added_at of the new tracks, null if none has one */
+function createNotificationMessage(playlist: PlaylistCache, lastUpdated: string | null): APIEmbed {
+    const fields: APIEmbedField[] = [
+        {
+            name: "Total",
+            value: playlist.items.total.toString(),
+            inline: true,
+        },
+    ];
+    if (lastUpdated !== null) {
+        fields.push({
+            name: "Last Updated",
+            value: discordRelativeTime(lastUpdated),
+            inline: true,
+        });
+    }
+
     return {
         title: `**${playlist.name}**`,
         description: playlist.description || "*No description*",
@@ -102,26 +126,15 @@ function createNotificationMessage(playlist: PlaylistCache, lastTrack: TrackLigh
             url: playlist.images[0]?.url || "https://dummyimage.com/400x400/000/fff.png",
         },
         color: 0x1db954, // Spotify green
-        fields: [
-            {
-                name: "Total",
-                value: playlist.items.total.toString(),
-                inline: true,
-            },
-            {
-                name: "Last Updated",
-                value: `<t:${Math.floor(new Date(lastTrack.added_at).getTime() / 1000)}:R>`,
-                inline: true,
-            },
-        ],
+        fields,
     };
 }
 
 /**
- * Sends the notification for the new tracks of a playlist, `allTracks` being its full new track list.
+ * Sends the notification for the new tracks of a playlist.
  * Throws if nothing could be sent or a send failed.
  */
-async function notify(client: ClientWrapper<true>, playlist: PlaylistCache, allTracks: TrackLight[], tracks: [TrackLight, number][]) {
+async function notify(client: ClientWrapper<true>, playlist: PlaylistCache, tracks: [PlayableTrack, number][]) {
     const playlistConfig = getPlaylistConfig(playlist.id);
     if (!playlistConfig) {
         throw new Error(`Playlist configuration not found for Id: ${playlist.id}`);
@@ -143,8 +156,8 @@ async function notify(client: ClientWrapper<true>, playlist: PlaylistCache, allT
         }
     }
 
-    const lastTrack = allTracks[allTracks.length - 1];
-    const notifMessage = createNotificationMessage(playlist, lastTrack);
+    const lastUpdated = latestDate(tracks.map(([track]) => track.added_at));
+    const notifMessage = createNotificationMessage(playlist, lastUpdated);
     await channel.send({
         content: `Content just dropped!${mention}`,
         embeds: [notifMessage],
@@ -162,7 +175,7 @@ async function notify(client: ClientWrapper<true>, playlist: PlaylistCache, allT
  * Fetches the tracks of a playlist, notifies the new ones, then commits and saves the entry.
  * Nothing is committed if the fetch or the notification fails, so the next check retries.
  */
-async function syncPlaylist(client: ClientWrapper<true>, entry: CacheEntry, playlist: PlaylistLight): Promise<void> {
+async function syncPlaylist(client: ClientWrapper<true>, entry: CacheEntry, playlist: PlaylistCache): Promise<void> {
     const tracksRes = await cache.fetchTracks(playlist);
     if (tracksRes.isErr()) {
         logError(`Failed to fetch the tracks of playlist ${playlist.id}: ${tracksRes.error}, retrying on next check`);
@@ -175,7 +188,7 @@ async function syncPlaylist(client: ClientWrapper<true>, entry: CacheEntry, play
 
     if (diff.length > 0) {
         try {
-            await notify(client, playlist, tracks, diff);
+            await notify(client, playlist, diff);
         } catch (error) {
             logError(`Failed to notify about new tracks in playlist ${playlist.id}: ${error}, retrying on next check`);
             return;
@@ -187,7 +200,7 @@ async function syncPlaylist(client: ClientWrapper<true>, entry: CacheEntry, play
 }
 
 /** Creates the cache entry of a playlist, logging instead of failing so the next check can retry */
-async function createEntry(channelId: string, playlist: PlaylistLight): Promise<void> {
+async function createEntry(channelId: string, playlist: PlaylistCache): Promise<void> {
     const entryRes = await cache.set(channelId, playlist);
     if (entryRes.isErr()) {
         logError(`Failed to create the cache entry of playlist ${playlist.id}: ${entryRes.error}, retrying on next check`);

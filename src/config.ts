@@ -6,9 +6,12 @@ import { rootPath } from "./utils.js";
 const configPath = path.join(rootPath, "config.json");
 const rawConfig = fs.readFileSync(configPath, "utf-8");
 
+/** Relative paths are resolved from the project root, like config.json, not from the working directory */
+const pathSchema = z.string().transform((p) => path.resolve(rootPath, p));
+
 const configSchema = z.object({
     cache: z.object({
-        path: z.string(),
+        path: pathSchema,
     }),
     discord: z.object({
         clientId: z.string(),
@@ -16,7 +19,7 @@ const configSchema = z.object({
     }),
     spotify: z.object({
         clientId: z.string(),
-        refreshTokenPath: z.string(),
+        refreshTokenPath: pathSchema,
         playlists: z.array(
             z.object({
                 name: z.string(),

@@ -23,7 +23,7 @@ vi.mock("../../src/spotify/api/endpoints.js", () => ({
 
 const { CacheEntry } = await import("../../src/spotify/entries/CacheEntry.js");
 const { Cache } = await import("../../src/spotify/entries/cache.js");
-import type { PlaylistCache, TrackLight } from "../../src/spotify/api/types/index.js";
+import type { PlayableTrack, PlaylistCache } from "../../src/spotify/api/types/index.js";
 
 function makePlaylist(snapshotId: string, total = 0): PlaylistCache {
     return {
@@ -37,7 +37,7 @@ function makePlaylist(snapshotId: string, total = 0): PlaylistCache {
     };
 }
 
-function makeTrack(id: string): TrackLight {
+function makeTrack(id: string): PlayableTrack {
     return {
         added_at: "2026-01-01T00:00:00Z",
         added_by: { id: "user1" },
@@ -107,10 +107,18 @@ describe("CacheEntry.diff", () => {
         ]);
     });
 
+    it("skips local files and unavailable items, keeping the positions of the others", () => {
+        const entry = new CacheEntry("channel1", makePlaylist("s1"), [makeTrack("a")]);
+        const localFile = { ...makeTrack("local"), item: { ...makeTrack("local").item, id: null } };
+        const unavailable = { ...makeTrack("gone"), item: null };
+        const diff = entry.diff([makeTrack("a"), localFile, unavailable, makeTrack("b")]);
+        expect(diff.map(([track, i]) => [track.item.id, i])).toEqual([["b", 3]]);
+    });
+
     it("does not change the committed state", () => {
         const entry = new CacheEntry("channel1", makePlaylist("s1"), [makeTrack("a")]);
         entry.diff([makeTrack("a"), makeTrack("b")]);
-        expect(entry.getTracks().map((t) => t.item.id)).toEqual(["a"]);
+        expect(entry.getTracks().map((t) => t.item?.id)).toEqual(["a"]);
         expect(entry.diff([makeTrack("a"), makeTrack("b")])).toHaveLength(1);
     });
 });
@@ -130,7 +138,7 @@ describe("Cache persistence", () => {
 
         const entry = await new Cache().load("channel1", "playlist1");
         expect(entry?.getSnapshotId()).toBe("s1");
-        expect(entry?.getTracks().map((t) => t.item.id)).toEqual(["a"]);
+        expect(entry?.getTracks().map((t) => t.item?.id)).toEqual(["a"]);
     });
 
     it("returns null when there is no cache file", async () => {

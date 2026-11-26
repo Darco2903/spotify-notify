@@ -29,10 +29,13 @@ export default class ClientWrapper<T extends boolean> extends Client<T> {
     }
 
     async start(): Promise<ClientWrapper<true>> {
-        this.login(config.discord.token);
-        return new Promise<ClientWrapper<true>>((resolve) => {
+        // listen before logging in, so the ready event cannot be missed
+        const ready = new Promise<ClientWrapper<true>>((resolve) => {
             this.once(Events.ClientReady, () => resolve(this as ClientWrapper<true>));
         });
+        // awaited so a login failure (e.g. invalid token) rejects start()
+        await this.login(config.discord.token);
+        return ready;
     }
 
     async stop(this: ClientWrapper<true>): Promise<void> {

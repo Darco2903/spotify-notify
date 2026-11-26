@@ -1,9 +1,9 @@
 import z from "zod";
-import { PlaylistItemsLightSchema } from "./PlaylistItems.js";
 
 export const PlaylistBaseSchema = z.object({
     name: z.string(),
-    description: z.string(),
+    /** null when the playlist has no description */
+    description: z.string().nullable(),
     external_urls: z.object({
         spotify: z.url(),
     }),
@@ -18,12 +18,7 @@ export const PlaylistBaseSchema = z.object({
     snapshot_id: z.string(),
 });
 
-export const PlaylistLightSchema = PlaylistBaseSchema.extend({
-    items: PlaylistItemsLightSchema,
-});
-
-export type PlaylistLight = z.infer<typeof PlaylistLightSchema>;
-
+/** The playlist without its items, as fetched when polling and as saved in the cache */
 export const PlaylistCacheSchema = PlaylistBaseSchema.extend({
     items: z.object({
         total: z.number(),

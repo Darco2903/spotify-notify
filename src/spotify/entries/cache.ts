@@ -2,7 +2,7 @@ import fs from "fs";
 import type { ResultAsync } from "neverthrow";
 import type { ApiFetchError } from "../api/core.js";
 import { CacheEntry } from "./CacheEntry.js";
-import type { PlaylistLight, TrackLight } from "../api/types/index.js";
+import type { PlaylistCache, TrackLight } from "../api/types/index.js";
 import { fetchPlaylistTracksFull as fetchPlaylistItemsFull } from "../api/endpoints.js";
 import { logError, logInfo, logWarning } from "../../logger.js";
 
@@ -45,7 +45,7 @@ export class Cache {
     }
 
     /** Fetches all the tracks of a playlist and adds a new entry for it */
-    set(channelId: string, playlist: PlaylistLight): ResultAsync<CacheEntry, ApiFetchError> {
+    set(channelId: string, playlist: PlaylistCache): ResultAsync<CacheEntry, ApiFetchError> {
         return this.fetchTracks(playlist).map((items) => {
             const entry = new CacheEntry(channelId, playlist, items);
             this.cache.set(playlist.id, entry);
@@ -54,7 +54,7 @@ export class Cache {
     }
 
     /** Fetches all the tracks of a playlist, without touching its entry */
-    fetchTracks(playlist: PlaylistLight): ResultAsync<TrackLight[], ApiFetchError> {
+    fetchTracks(playlist: PlaylistCache): ResultAsync<TrackLight[], ApiFetchError> {
         return fetchPlaylistItemsFull(playlist, (progress) => {
             logInfo(
                 `${"Fetching tracks:".cyan} ${progress.current.toString().padStart(progress.total.toString().length, "0").green}/${

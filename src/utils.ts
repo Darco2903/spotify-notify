@@ -62,3 +62,22 @@ export function safeParse<T>(schema: ZodType<T>, data: any): Result<T, ZodError>
         return err(parseResult.error);
     }
 }
+
+/** The latest of the given ISO dates, ignoring null and invalid ones. null if there is none */
+export function latestDate(dates: (string | null)[]): string | null {
+    let latest: string | null = null;
+    let latestTime = -Infinity;
+    for (const date of dates) {
+        const time = date === null ? NaN : new Date(date).getTime();
+        if (!Number.isNaN(time) && time > latestTime) {
+            latest = date;
+            latestTime = time;
+        }
+    }
+    return latest;
+}
+
+/** Discord relative timestamp markup for an ISO date */
+export function discordRelativeTime(date: string): string {
+    return `<t:${Math.floor(new Date(date).getTime() / 1000)}:R>`;
+}
