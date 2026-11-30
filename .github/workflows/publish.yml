@@ -17,6 +17,9 @@ jobs:
   build:
     needs: check
     runs-on: ${{ matrix.runner }}
+    environment:
+      name: production
+      deployment: false
     permissions:
       contents: read
     strategy:
@@ -71,6 +74,9 @@ jobs:
   merge:
     needs: build
     runs-on: ubuntu-latest
+    environment:
+      name: production
+      deployment: false
     permissions: {}
     steps:
       - uses: actions/download-artifact@v8
@@ -107,6 +113,8 @@ jobs:
   deploy:
     needs: merge
     runs-on: ubuntu-latest
+    environment:
+      name: production
     permissions: {}
     steps:
       - name: Install cloudflared
